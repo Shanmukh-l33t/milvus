@@ -2802,6 +2802,7 @@ func (m *Meta) completeMixCompactionMutation(
 ) ([]*SegmentInfo, error) {
 	var compactFromSegIDs []int64
 	var compactFromSegInfos []*SegmentInfo
+	var retireSegInfos []*SegmentInfo
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil {
@@ -2809,13 +2810,20 @@ func (m *Meta) completeMixCompactionMutation(
 		}
 
 		// Re-validate segment health to prevent race condition with drop collection
-		// between ValidateSegmentStateBeforeCompleteCompactionMutation and here
+		// between ValidateSegmentStateBeforeCompleteCompactionMutation and here.
+		// An input already retired by this task's own partial mutation is
+		// skipped so the remaining retirements can still be written.
 		if !IsSegmentHealthy(segment) {
-			mlog.Warn(m.Ctx, "input segment was dropped during compaction mutation",
-				mlog.Int64("planID", t.GetPlanID()),
-				mlog.Int64("segmentID", segmentID),
-				mlog.String("state", segment.GetState().String()))
-			return nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
+			if !segment.GetCompacted() || !m.compactionRetiredByTaskLocked(segmentID, t.GetInputSegments()) {
+				mlog.Warn(m.Ctx, "input segment was dropped during compaction mutation",
+					mlog.Int64("planID", t.GetPlanID()),
+					mlog.Int64("segmentID", segmentID),
+					mlog.String("state", segment.GetState().String()))
+				return nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
+			}
+			compactFromSegInfos = append(compactFromSegInfos, segment)
+			compactFromSegIDs = append(compactFromSegIDs, segmentID)
+			continue
 		}
 
 		cloned := segment.Clone()
@@ -2824,6 +2832,7 @@ func (m *Meta) completeMixCompactionMutation(
 
 		compactFromSegInfos = append(compactFromSegInfos, cloned)
 		compactFromSegIDs = append(compactFromSegIDs, cloned.GetID())
+		retireSegInfos = append(retireSegInfos, cloned)
 
 		UpdateSegState(cloned, commonpb.SegmentState_Dropped)
 
@@ -2842,7 +2851,21 @@ func (m *Meta) completeMixCompactionMutation(
 	fallbackStart, fallbackDml := getCompactionFallbackPositions(compactFromSegInfos)
 
 	compactToSegments := make([]*SegmentInfo, 0)
+	newOutputs := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
+		// A partial or repeated mutation can find its output already stored.
+		// Verify the stored lineage and reuse it instead of writing it again,
+		// so later valid updates to that segment are not overwritten.
+		if existing := m.Segments.GetSegment(compactToSegment.GetSegmentID()); existing != nil {
+			if !segmentIDSetEqual(existing.GetCompactionFrom(), compactFromSegIDs) || existing.GetNumOfRows() != compactToSegment.GetNumOfRows() {
+				return nil, merr.WrapErrDataIntegrityMsg("conflicting compaction output for segment %d", compactToSegment.GetSegmentID())
+			}
+			if err := checkCompactionFieldSizeReplay(existing.SegmentInfo, compactToSegment); err != nil {
+				return nil, err
+			}
+			compactToSegments = append(compactToSegments, existing)
+			continue
+		}
 		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
@@ -2894,8 +2917,9 @@ func (m *Meta) completeMixCompactionMutation(
 			mlog.Int64s("expirQuantiles", compactToSegmentInfo.GetExpirQuantiles()),
 		)
 		compactToSegments = append(compactToSegments, compactToSegmentInfo)
+		newOutputs = append(newOutputs, compactToSegmentInfo)
 	}
-	if m.canStageCompactionOutputs(t, compactToSegments) {
+	if len(newOutputs) == len(compactToSegments) && m.canStageCompactionOutputs(t, compactToSegments) {
 		// Persist outputs and their group together. Originals remain live and
 		// reserved until the inspector commits the group's publication.
 		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments); err != nil {
@@ -2905,11 +2929,11 @@ func (m *Meta) completeMixCompactionMutation(
 	}
 
 	mlog.Debug(m.Ctx, "meta update: prepare for meta mutation - complete")
-	compactFromInfos := lo.Map(compactFromSegInfos, func(info *SegmentInfo, _ int) *datapb.SegmentInfo {
+	compactFromInfos := lo.Map(retireSegInfos, func(info *SegmentInfo, _ int) *datapb.SegmentInfo {
 		return info.SegmentInfo
 	})
 
-	compactToInfos := lo.Map(compactToSegments, func(info *SegmentInfo, _ int) *datapb.SegmentInfo {
+	compactToInfos := lo.Map(newOutputs, func(info *SegmentInfo, _ int) *datapb.SegmentInfo {
 		return info.SegmentInfo
 	})
 
@@ -2920,20 +2944,24 @@ func (m *Meta) completeMixCompactionMutation(
 	for _, seg := range compactToInfos {
 		actions = append(actions, metastore.AddSegment(seg)...)
 	}
-	// Retire the inputs, with the GC-compat binlog write for a dropped
-	// segment whose binlogs are not stored separately (the pre-split
-	// inline-binlog format). A modern compacted input has them, so the
-	// write is a no-op.
-	retirements, err := metastore.AlterSegmentActions(m.Ctx, m.Catalog, compactFromInfos)
-	if err != nil {
-		return nil, err
+	if len(compactFromInfos) > 0 {
+		// Retire the inputs, with the GC-compat binlog write for a dropped
+		// segment whose binlogs are not stored separately (the pre-split
+		// inline-binlog format). A modern compacted input has them, so the
+		// write is a no-op.
+		retirements, err := metastore.AlterSegmentActions(m.Ctx, m.Catalog, compactFromInfos)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, retirements...)
 	}
-	actions = append(actions, retirements...)
-	if err := m.Catalog.Update(m.Ctx, actions...); err != nil {
-		mlog.Warn(m.Ctx, "fail to update compaction segments", mlog.Err(err))
-		return nil, err
+	if len(actions) > 0 {
+		if err := m.Catalog.Update(m.Ctx, actions...); err != nil {
+			mlog.Warn(m.Ctx, "fail to update compaction segments", mlog.Err(err))
+			return nil, err
+		}
 	}
-	m.Segments.PublishSegments(append(append([]*SegmentInfo{}, compactFromSegInfos...), compactToSegments...))
+	m.Segments.PublishSegments(append(append([]*SegmentInfo{}, retireSegInfos...), newOutputs...))
 
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after compaction - complete")
 	return compactToSegments, nil
@@ -2984,6 +3012,11 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 	}
 
 	mutationApplied := m.compactionMutationAppliedLocked(t.GetInputSegments())
+	if !mutationApplied && m.compactionMutationPartiallyAppliedLocked(t) {
+		// Some inputs were already retired by this task's own output.
+		// Keep the task recoverable so the remaining retirements can finish.
+		mutationApplied = true
+	}
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if !IsSegmentHealthy(segment) {
@@ -3017,6 +3050,40 @@ func (m *Meta) compactionMutationAppliedLocked(inputSegments []int64) bool {
 		}
 	}
 	return true
+}
+
+// compactionRetiredByTaskLocked reports whether segmentID was retired by an
+// output whose CompactionFrom covers the task's full input set.
+func (m *Meta) compactionRetiredByTaskLocked(segmentID int64, inputSegments []int64) bool {
+	outputs, ok := m.Segments.GetCompactionTo(segmentID)
+	if !ok || len(outputs) == 0 {
+		return false
+	}
+	for _, output := range outputs {
+		if !segmentIDSetEqual(output.GetCompactionFrom(), inputSegments) {
+			return false
+		}
+	}
+	return true
+}
+
+// compactionMutationPartiallyAppliedLocked reports whether some inputs were
+// already retired by this task's output while other inputs remain live. This
+// is a recoverable continuation, not a conflicting fresh admission.
+func (m *Meta) compactionMutationPartiallyAppliedLocked(t *datapb.CompactionTask) bool {
+	inputSegments := t.GetInputSegments()
+	retired := false
+	for _, segmentID := range inputSegments {
+		segment := m.Segments.GetSegment(segmentID)
+		if IsSegmentHealthy(segment) {
+			continue
+		}
+		if segment == nil || !segment.GetCompacted() || !m.compactionRetiredByTaskLocked(segmentID, inputSegments) {
+			return false
+		}
+		retired = true
+	}
+	return retired
 }
 
 func (m *Meta) appliedCompactionResultLocked(
